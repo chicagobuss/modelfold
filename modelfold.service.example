@@ -1,0 +1,15 @@
+[Unit]
+Description=Modelfold - Lightweight 3D Model Vault (Go + SQLite)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/modelfold/env
+ExecStart=%h/.local/bin/modelfold
+Restart=on-failure
+RestartSec=3
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target
