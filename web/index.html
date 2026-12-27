@@ -171,8 +171,10 @@ function renderMoreButton() {
   btn.textContent = state.loading ? "Loading…" : `Load more (${state.items.length} of ${state.total})`;
 }
 
+let listSeq = 0;
 async function loadModels(reset = true) {
   if (state.loading && !reset) return;
+  const seq = ++listSeq;
   if (reset) {
     state.page = 1;
     state.items = [];
@@ -187,6 +189,7 @@ async function loadModels(reset = true) {
     if (state.library) p.set("library", state.library);
     if (state.tag) p.set("tag", state.tag);
     const res = await api("/api/v1/models?" + p.toString());
+    if (seq !== listSeq) return; // a newer search or filter replaced this request
     const batch = res.items || [];
     state.total = Number(res.total || 0);
     state.hasMore = Boolean(res.has_more);
@@ -199,8 +202,10 @@ async function loadModels(reset = true) {
       g.insertAdjacentHTML("beforeend", batch.map(renderCard).join(""));
     }
   } finally {
-    state.loading = false;
-    renderMoreButton();
+    if (seq === listSeq) {
+      state.loading = false;
+      renderMoreButton();
+    }
   }
 }
 
