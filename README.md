@@ -40,6 +40,20 @@ LIBRARIES="designs|My designs|/data/models/designs|ro;imports|Imports|/data/mode
 
 Open `http://localhost:3215/` in your browser.
 
+### Docker
+
+```bash
+docker build -t modelfold .
+docker run -d --name modelfold -p 3215:3215 \
+  -e API_TOKENS="replace-with-a-strong-random-token" \
+  -e LIBRARIES="designs|My designs|/libraries/designs|ro" \
+  -v modelfold-data:/data \
+  -v /path/to/designs:/libraries/designs:ro \
+  modelfold
+```
+
+The container runs as user 1000, which needs read access to your library folders and write access to any that take uploads.
+
 ### Migrating from Manyfold (read-only)
 
 Modelfold can import metadata from an existing Manyfold SQLite database while leaving Manyfold and your files untouched:
