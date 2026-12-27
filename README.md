@@ -54,6 +54,13 @@ Modelfold can import metadata from an existing Manyfold SQLite database while le
 
 Original model and file `public_id`s are preserved so existing links continue to work.
 
+If your Manyfold runs on Postgres, export it to SQLite first, then pass that file as `--manyfold-db`. Everything after the output name is your `psql` command:
+
+```bash
+python3 tools/manyfold_pg_export.py manyfold.sqlite3 \
+  docker exec manyfold-db psql -U manyfold -d manyfold
+```
+
 ## Configuration
 
 All settings are configured via environment variables:
