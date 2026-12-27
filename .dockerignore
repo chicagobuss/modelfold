@@ -1,0 +1,6 @@
+.git
+modelfold
+*.db
+*.db-wal
+*.db-shm
+.env
