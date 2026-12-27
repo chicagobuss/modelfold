@@ -102,7 +102,9 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 	}
 
 	// Report any catalogable files placed directly in the library root (models must live in subfolders).
+	rootEmpty := true
 	if rootEnts, rerr := os.ReadDir(lib.RootPath); rerr == nil {
+		rootEmpty = len(rootEnts) == 0
 		var rootFiles []string
 		for _, e := range rootEnts {
 			if !e.IsDir() && isCatalogableFile(e.Name()) {
@@ -177,6 +179,10 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 		dirAbs, rerr := sc.storage.ResolvePath(lib.RootPath, km.relPath)
 		if rerr == nil {
 			if _, serr := os.Stat(dirAbs); os.IsNotExist(serr) {
+				// An empty root usually means the share is not mounted, so keep the catalog.
+				if rootEmpty {
+					continue
+				}
 				if _, derr := sc.store.db.ExecContext(ctx, `UPDATE models SET deleted_at = ?, updated_at = ? WHERE id = ?`, missingDeletePrefix+nowISO(), nowISO(), km.id); derr == nil {
 					_, _ = sc.store.db.ExecContext(ctx, `DELETE FROM models_fts WHERE model_id = ?`, km.id)
 					rep.ModelsRemoved++
