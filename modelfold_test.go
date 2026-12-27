@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func setupTestServer(t *testing.T, apiToken string) (*Server, http.Handler, string, string) {
@@ -312,5 +314,303 @@ INSERT INTO taggings VALUES (1, 1, 8, 'Model'), (2, 2, 27, 'Model'), (3, 3, 27, 
 	}
 	if len(m1.Tags) != 0 {
 		t.Fatalf("expected !new stripped, got %v", m1.Tags)
+	}
+}
+
+func TestSourceURLValidation(t *testing.T) {
+	_, h, _, _ := setupTestServer(t, "")
+
+	for _, bad := range []string{"javascript:alert(1)", "JAVASCRIPT:void(0)", "data:text/html,<script>", "file:///etc/passwd", "not-a-url"} {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("name", "Unsafe URL Test")
+		_ = mw.WriteField("source_url", bad)
+		fw, _ := mw.CreateFormFile("file", "part.stl")
+		_, _ = io.WriteString(fw, "solid a\nendsolid a\n")
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/models", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for source_url=%q on POST, got %d: %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Valid https URL succeeds, then PATCH with javascript: must be rejected.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("name", "Good URL")
+	_ = mw.WriteField("source_url", "https://example.com/thing/42")
+	fw, _ := mw.CreateFormFile("file", "part.stl")
+	_, _ = io.WriteString(fw, "solid a\nendsolid a\n")
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/models", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid https URL, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var created Model
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	preq := httptest.NewRequest(http.MethodPatch, "/api/v1/models/"+created.ID, strings.NewReader(`{"source_url":"javascript:alert(1)"}`))
+	prec := httptest.NewRecorder()
+	h.ServeHTTP(prec, preq)
+	if prec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for javascript: on PATCH, got %d: %s", prec.Code, prec.Body.String())
+	}
+}
+
+func TestWebUINoInlineOnclickAndSafeHelpers(t *testing.T) {
+	data, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(data)
+	if strings.Contains(strings.ToLower(html), "onclick=") {
+		t.Fatalf("web/index.html must not contain inline onclick= attributes")
+	}
+	for _, needle := range []string{"safeHTTPURL", "btn-more", "1073741824", `data-tag=`, `data-lib=`} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("web/index.html missing expected %q", needle)
+		}
+	}
+}
+
+func TestSearchDotsAndUnicode(t *testing.T) {
+	srv, _, designsDir, _ := setupTestServer(t, "")
+	ctx := context.Background()
+
+	mk := func(folder, fname string) {
+		d := filepath.Join(designsDir, folder)
+		_ = os.MkdirAll(d, 0o755)
+		_ = os.WriteFile(filepath.Join(d, fname), []byte("solid x\nendsolid x\n"), 0o644)
+	}
+	mk("holder-v04", "holder_v0.4.stl")
+	mk("cafe-tray", "café_tray.stl")
+	mk("cjk-model", "支架模型.stl")
+
+	if _, err := srv.scanner.ScanAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		query   string
+		wantRel string
+	}{
+		{"0.4", "holder-v04"},
+		{"v0.4", "holder-v04"},
+		{"holder_v0.4", "holder-v04"},
+		{"café", "cafe-tray"},
+		{"cafe", "cafe-tray"},
+		{"支架模型", "cjk-model"},
+		{"模型", "cjk-model"},
+	} {
+		res, err := srv.store.ListModels(ctx, ListFilter{Query: tc.query, Limit: 50})
+		if err != nil {
+			t.Fatalf("query %q error: %v", tc.query, err)
+		}
+		if res.Total != 1 || res.Items[0].RelPath != tc.wantRel {
+			t.Fatalf("query %q: expected 1 hit (%s), got total=%d items=%+v", tc.query, tc.wantRel, res.Total, res.Items)
+		}
+	}
+}
+
+func TestScannerMissingFolderHideRestoreAndRootFiles(t *testing.T) {
+	srv, _, designsDir, _ := setupTestServer(t, "")
+	ctx := context.Background()
+
+	// Loose file directly in library root should be counted & skipped.
+	_ = os.WriteFile(filepath.Join(designsDir, "loose.stl"), []byte("solid l\nendsolid l\n"), 0o644)
+
+	mDir := filepath.Join(designsDir, "gear-box")
+	_ = os.MkdirAll(mDir, 0o755)
+	_ = os.WriteFile(filepath.Join(mDir, "gear.stl"), []byte("solid g\nendsolid g\n"), 0o644)
+
+	rep, err := srv.scanner.ScanAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ModelsAdded != 1 || rep.RootFilesSkipped != 1 {
+		t.Fatalf("unexpected initial scan report: %+v", rep)
+	}
+
+	// Remove folder on disk -> rescan hides model and removes from FTS.
+	_ = os.RemoveAll(mDir)
+	rep, err = srv.scanner.ScanAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ModelsRemoved != 1 {
+		t.Fatalf("expected ModelsRemoved=1, got %+v", rep)
+	}
+	lst, _ := srv.store.ListModels(ctx, ListFilter{Query: "gear", Limit: 50})
+	if lst.Total != 0 {
+		t.Fatalf("expected 0 hits after folder deleted, got %d", lst.Total)
+	}
+
+	// Restore folder on disk -> rescan restores the model cleanly.
+	_ = os.MkdirAll(mDir, 0o755)
+	_ = os.WriteFile(filepath.Join(mDir, "gear.stl"), []byte("solid g2\nendsolid g2\n"), 0o644)
+	rep, err = srv.scanner.ScanAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ModelsRestored != 1 {
+		t.Fatalf("expected ModelsRestored=1, got %+v", rep)
+	}
+	lst, _ = srv.store.ListModels(ctx, ListFilter{Query: "gear", Limit: 50})
+	if lst.Total != 1 {
+		t.Fatalf("expected restored model in search, got %d", lst.Total)
+	}
+}
+
+func TestLiveETagUpdatesOnDiskEdit(t *testing.T) {
+	srv, h, _, importsDir := setupTestServer(t, "")
+	ctx := context.Background()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("name", "Editable Part")
+	fw, _ := mw.CreateFormFile("file", "part.stl")
+	_, _ = io.WriteString(fw, "solid v1\nendsolid v1\n")
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/models", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d", rec.Code)
+	}
+	var created Model
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	rawURL := created.FirstPrintable.RawURL
+
+	// First GET captures ETag.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, rawURL, nil))
+	etag1 := rec1.Header().Get("ETag")
+	if etag1 == "" {
+		t.Fatalf("missing ETag on raw download")
+	}
+
+	// Replace file on disk with different content & newer mtime, then rescan.
+	diskPath := filepath.Join(importsDir, created.RelPath, created.FirstPrintable.RelPath)
+	newContent := "solid version_two_longer_payload\nendsolid version_two_longer_payload\n"
+	if err := os.WriteFile(diskPath, []byte(newContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(diskPath, future, future)
+	if _, err := srv.scanner.ScanAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request with old ETag must return 200 OK with updated content and a new ETag (NOT stale 304).
+	req2 := httptest.NewRequest(http.MethodGet, rawURL, nil)
+	req2.Header.Set("If-None-Match", etag1)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 after disk edit, got %d", rec2.Code)
+	}
+	if rec2.Body.String() != newContent {
+		t.Fatalf("expected updated body, got %q", rec2.Body.String())
+	}
+	if rec2.Header().Get("ETag") == etag1 {
+		t.Fatalf("expected ETag to change after disk edit")
+	}
+}
+
+func TestMultiZipCollisionAttachZipAndUnsupportedTypes(t *testing.T) {
+	srv, h, _, _ := setupTestServer(t, "")
+	ctx := context.Background()
+
+	// 1. Two zips in one upload containing colliding "part.stl" must preserve BOTH files.
+	z1 := makeTestZip(t, map[string]string{"part.stl": "solid A\nendsolid A\n"})
+	z2 := makeTestZip(t, map[string]string{"part.stl": "solid B\nendsolid B\n"})
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("name", "Multi Zip")
+	w1, _ := mw.CreateFormFile("file", "a.zip")
+	_, _ = w1.Write(z1)
+	w2, _ := mw.CreateFormFile("file", "b.zip")
+	_, _ = w2.Write(z2)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/models", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("multi-zip upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created Model
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	if created.FileCount != 2 {
+		t.Fatalf("expected both colliding zip files kept (2), got %d (%+v)", created.FileCount, created.Files)
+	}
+
+	// 2. Attach a zip to the existing model -> must unpack and survive rescan.
+	z3 := makeTestZip(t, map[string]string{"extra.stl": "solid C\nendsolid C\n", "model.iges": "IGES DATA"})
+	var body2 bytes.Buffer
+	mw2 := multipart.NewWriter(&body2)
+	w3, _ := mw2.CreateFormFile("file", "c.zip")
+	_, _ = w3.Write(z3)
+	_ = mw2.Close()
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/models/"+created.ID+"/files", &body2)
+	req2.Header.Set("Content-Type", mw2.FormDataContentType())
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("attach zip failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if _, err := srv.scanner.ScanAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := srv.store.GetModel(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.FileCount != 4 {
+		t.Fatalf("expected 4 files surviving rescan (2 + extra.stl + model.iges), got %d (%+v)", after.FileCount, after.Files)
+	}
+
+	// 3. Unsupported file type upload is rejected consistently instead of vanishing on rescan.
+	var body3 bytes.Buffer
+	mw3 := multipart.NewWriter(&body3)
+	_ = mw3.WriteField("name", "Bad Ext")
+	w4, _ := mw3.CreateFormFile("file", "payload.xyz")
+	_, _ = io.WriteString(w4, "unsupported")
+	_ = mw3.Close()
+
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/models", &body3)
+	req3.Header.Set("Content-Type", mw3.FormDataContentType())
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported file extension, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestTruncateUTF8Readme(t *testing.T) {
+	// Put a 3-byte UTF-8 rune ("中") straddling byte 4000.
+	raw := strings.Repeat("a", 3999) + "中文说明" + strings.Repeat("b", 100)
+	p := filepath.Join(t.TempDir(), "README.txt")
+	if err := os.WriteFile(p, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, notes := parseReadmeMetadata(p)
+	if !utf8.ValidString(notes) {
+		t.Fatalf("truncated README contains invalid UTF-8")
+	}
+	if !strings.HasSuffix(notes, "…") {
+		t.Fatalf("expected ellipsis on truncated README")
 	}
 }

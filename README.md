@@ -8,7 +8,7 @@ Designed for self-hosters who want a fast, low-memory (`~13 MiB` RSS) catalog fo
 
 - **Single static binary (`CGO_ENABLED=0`)** — ~9 MiB executable with embedded web UI (`//go:embed`) and zero external runtime dependencies.
 - **Tiny footprint** — typically ~12–20 MiB RAM at runtime with pure-Go SQLite (`modernc.org/sqlite`) in WAL mode.
-- **In-place filesystem libraries** — indexes existing folders without copying or reorganizing your files; supports read-only libraries (ideal for rsynced CAD folders) alongside a writable default upload library.
+- **In-place filesystem libraries** — indexes existing folders without copying or reorganizing your files; supports read-only libraries (ideal for rsynced CAD folders) alongside a writable default upload library. Each model should live in its own subfolder inside a library root (loose files placed directly in a library root are skipped and logged).
 - **Instant full-text search** — SQLite FTS5 across model names, notes, tags, and filenames.
 - **Synchronous uploads & safe `.zip` unpacking** — streaming `multipart/form-data` uploads with zip-slip protection, size/file-count caps, automatic wrapper-folder stripping, and Thingiverse `README.txt` metadata extraction.
 - **Incremental background scanner** — watches configured library roots on startup and on a configurable interval, ignoring build output folders (`out/`, `gcode/`), raw `.gcode`, `__MACOSX/`, dotfiles, and `datapackage.json`.

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -29,19 +31,24 @@ var (
 		".gif":  true,
 	}
 	sourceExts = map[string]bool{
-		".scad":  true,
-		".step":  true,
-		".stp":   true,
-		".f3d":   true,
-		".fcstd": true,
-		".blend": true,
-		".svg":   true,
-		".dxf":   true,
-		".py":    true,
-		".md":    true,
-		".txt":   true,
-		".pdf":   true,
-		".json":  true,
+		".scad":   true,
+		".step":   true,
+		".stp":    true,
+		".iges":   true,
+		".igs":    true,
+		".dae":    true,
+		".amf":    true,
+		".ply":    true,
+		".f3d":    true,
+		".fcstd":  true,
+		".blend":  true,
+		".svg":    true,
+		".dxf":    true,
+		".py":     true,
+		".md":     true,
+		".txt":    true,
+		".pdf":    true,
+		".json":   true,
 	}
 	ignoredNames = map[string]bool{
 		"datapackage.json": true,
@@ -214,6 +221,55 @@ func isCatalogableFile(filename string) bool {
 	return printableExts[ext] || imageExts[ext] || sourceExts[ext]
 }
 
+// validateSourceURL allows only empty strings or http/https URLs with a host,
+// blocking javascript:, data:, file:, and other unsafe URI schemes.
+func validateSourceURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid source_url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return "", errors.New("source_url must use http:// or https://")
+	}
+	return s, nil
+}
+
+// uniqueDestPath returns a non-colliding relative path and absolute path inside dirAbs.
+func uniqueDestPath(dirAbs, rel string) (string, string, error) {
+	dirPart := path.Dir(rel)
+	base := path.Base(rel)
+	candRel := rel
+	destAbs := filepath.Join(dirAbs, filepath.FromSlash(candRel))
+	if _, err := os.Stat(destAbs); err == nil {
+		ext := path.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		found := false
+		for i := 2; i < 10000; i++ {
+			nextBase := fmt.Sprintf("%s-%d%s", stem, i, ext)
+			if dirPart == "." || dirPart == "" {
+				candRel = nextBase
+			} else {
+				candRel = path.Join(dirPart, nextBase)
+			}
+			candAbs := filepath.Join(dirAbs, filepath.FromSlash(candRel))
+			if _, serr := os.Stat(candAbs); os.IsNotExist(serr) {
+				destAbs = candAbs
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", "", fmt.Errorf("too many filename collisions for %s", base)
+		}
+	}
+	return filepath.ToSlash(candRel), destAbs, nil
+}
+
 // WriteFile streams r into rootPath/relDir/filename safely via a temp file + rename.
 func (s *LocalStorage) WriteFile(rootPath, relDir, filename string, r io.Reader, maxBytes int64) (WrittenFile, error) {
 	dirAbs, err := s.ResolvePath(rootPath, relDir)
@@ -224,19 +280,9 @@ func (s *LocalStorage) WriteFile(rootPath, relDir, filename string, r io.Reader,
 		return WrittenFile{}, err
 	}
 	cleanName := sanitizeFilename(filename)
-	destAbs := filepath.Join(dirAbs, cleanName)
-	// Avoid clobbering an existing file inside the same upload by disambiguating if needed.
-	if _, err := os.Stat(destAbs); err == nil {
-		ext := filepath.Ext(cleanName)
-		stem := strings.TrimSuffix(cleanName, ext)
-		for i := 2; i < 1000; i++ {
-			cand := fmt.Sprintf("%s-%d%s", stem, i, ext)
-			if _, serr := os.Stat(filepath.Join(dirAbs, cand)); os.IsNotExist(serr) {
-				cleanName = cand
-				destAbs = filepath.Join(dirAbs, cand)
-				break
-			}
-		}
+	cleanRel, destAbs, err := uniqueDestPath(dirAbs, cleanName)
+	if err != nil {
+		return WrittenFile{}, err
 	}
 
 	tmp, err := os.CreateTemp(dirAbs, ".modelfold-tmp-*")
@@ -273,7 +319,7 @@ func (s *LocalStorage) WriteFile(rootPath, relDir, filename string, r io.Reader,
 	cleanup = false
 
 	return WrittenFile{
-		RelPath: cleanName,
+		RelPath: cleanRel,
 		AbsPath: destAbs,
 		Size:    n,
 		SHA256:  hex.EncodeToString(h.Sum(nil)),
@@ -323,7 +369,7 @@ func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalByte
 				break
 			}
 		}
-		if skip || isIgnoredFile(parts[len(parts)-1]) {
+		if skip || !isCatalogableFile(parts[len(parts)-1]) {
 			continue
 		}
 		entries = append(entries, entry{zf: zf, parts: parts})
@@ -359,8 +405,14 @@ func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalByte
 			safeParts[i] = sanitizeFilename(p)
 		}
 		rel := path.Join(safeParts...)
-		destAbs, err := s.ResolvePath(dirAbs, rel)
+		if _, err := s.ResolvePath(dirAbs, rel); err != nil {
+			return nil, fmt.Errorf("zip path rejected: %w", err)
+		}
+		finalRel, destAbs, err := uniqueDestPath(dirAbs, rel)
 		if err != nil {
+			return nil, err
+		}
+		if _, err := s.ResolvePath(dirAbs, finalRel); err != nil {
 			return nil, fmt.Errorf("zip path rejected: %w", err)
 		}
 		if err := os.MkdirAll(filepath.Dir(destAbs), 0o755); err != nil {
@@ -371,7 +423,7 @@ func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalByte
 		if err != nil {
 			return nil, err
 		}
-		outF, err := os.OpenFile(destAbs, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		outF, err := os.OpenFile(destAbs, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 		if err != nil {
 			_ = rc.Close()
 			return nil, err
@@ -385,17 +437,20 @@ func (s *LocalStorage) ExtractZip(rootPath, relDir, zipPath string, maxTotalByte
 		_ = rc.Close()
 		closeErr := outF.Close()
 		if copyErr != nil {
+			_ = os.Remove(destAbs)
 			return nil, copyErr
 		}
 		if closeErr != nil {
+			_ = os.Remove(destAbs)
 			return nil, closeErr
 		}
 		totalBytes += n
 		if totalBytes > maxTotalBytes {
+			_ = os.Remove(destAbs)
 			return nil, fmt.Errorf("extracted archive exceeds size limit (%d bytes)", maxTotalBytes)
 		}
 		written = append(written, WrittenFile{
-			RelPath: filepath.ToSlash(rel),
+			RelPath: finalRel,
 			AbsPath: destAbs,
 			Size:    n,
 			SHA256:  hex.EncodeToString(h.Sum(nil)),
@@ -423,22 +478,31 @@ func (s *LocalStorage) RemoveDir(rootPath, relDir string) error {
 	return os.RemoveAll(target)
 }
 
+// truncateUTF8 truncates s to at most maxBytes bytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 // parseReadmeMetadata extracts a Thingiverse URL and clean notes summary from a README.txt/md file.
 func parseReadmeMetadata(filePath string) (sourceURL, notes string) {
 	data, err := os.ReadFile(filePath)
 	if err != nil || len(data) == 0 {
 		return "", ""
 	}
-	if len(data) > 64*1024 {
-		data = data[:64*1024]
-	}
-	text := strings.TrimSpace(string(data))
+	text := strings.TrimSpace(truncateUTF8(string(data), 64*1024))
 	if m := tvURLRe.FindString(text); m != "" {
 		sourceURL = m
 	}
-	// Trim long READMEs to a tidy summary block.
+	// Trim long READMEs to a tidy summary block on a UTF-8 rune boundary.
 	if len(text) > 4000 {
-		text = text[:4000] + "…"
+		text = truncateUTF8(text, 4000) + "…"
 	}
 	return sourceURL, text
 }

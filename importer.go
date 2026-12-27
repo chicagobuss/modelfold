@@ -245,7 +245,7 @@ FROM models ORDER BY id`)
 		if notes == "" {
 			notes = strings.TrimSpace(m.caption)
 		}
-		srcURL := linkByModel[m.intID]
+		srcURL, _ := validateSourceURL(linkByModel[m.intID])
 		previewPub := ""
 		if m.previewIntID > 0 {
 			previewPub = filePublicByInt[m.previewIntID]

@@ -210,9 +210,8 @@ func (s *Server) rawFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "file unavailable")
 		return
 	}
-	if f.SHA256 != "" {
-		w.Header().Set("ETag", `"`+f.SHA256[:16]+`"`)
-	}
+	// Build ETag from live on-disk size + mtime so edits on disk are never served stale.
+	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, info.Size(), info.ModTime().UnixNano()))
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	setContentHeaders(w, f.MimeType, f.Filename)
 	http.ServeContent(w, r, f.Filename, info.ModTime(), fp)
@@ -332,6 +331,15 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sourceURL != "" {
+		validated, verr := validateSourceURL(sourceURL)
+		if verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+		sourceURL = validated
+	}
+
 	var lib Library
 	if libID != "" {
 		lib, err = s.store.GetLibrary(r.Context(), libID)
@@ -372,7 +380,7 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 			written = append(written, extracted...)
 			continue
 		}
-		if isIgnoredFile(sf.origName) {
+		if !isCatalogableFile(sf.origName) {
 			continue
 		}
 		f, oerr := os.Open(sf.tmpPath)
@@ -390,7 +398,7 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(written) == 0 {
-		writeError(w, http.StatusBadRequest, "no valid model files found in upload")
+		writeError(w, http.StatusBadRequest, "no supported model files found in upload")
 		return
 	}
 
@@ -482,7 +490,15 @@ func (s *Server) addModelFiles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "expected multipart/form-data")
 		return
 	}
-	added := 0
+	tmpDir, err := os.MkdirTemp("", "modelfold-attach-*")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	var added int
+	var totalBytes int64
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -493,22 +509,82 @@ func (s *Server) addModelFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fname := part.FileName()
-		if fname == "" || isIgnoredFile(fname) {
+		if fname == "" {
 			_ = part.Close()
 			continue
 		}
-		wf, werr := s.storage.WriteFile(lib.RootPath, m.RelPath, fname, part, s.cfg.MaxUploadBytes)
+		cleanFn := sanitizeFilename(fname)
+		ext := strings.ToLower(filepath.Ext(cleanFn))
+		if ext == ".zip" {
+			tf, terr := os.CreateTemp(tmpDir, "zip-*")
+			if terr != nil {
+				_ = part.Close()
+				writeError(w, http.StatusInternalServerError, terr.Error())
+				return
+			}
+			rem := s.cfg.MaxUploadBytes - totalBytes
+			if rem < 0 {
+				rem = 0
+			}
+			n, cerr := io.Copy(tf, io.LimitReader(part, rem+1))
+			_ = part.Close()
+			_ = tf.Close()
+			if cerr != nil {
+				writeError(w, http.StatusBadRequest, "zip upload error: "+cerr.Error())
+				return
+			}
+			totalBytes += n
+			if totalBytes > s.cfg.MaxUploadBytes {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum size")
+				return
+			}
+			extracted, zerr := s.storage.ExtractZip(lib.RootPath, m.RelPath, tf.Name(), s.cfg.MaxUploadBytes)
+			if zerr != nil {
+				writeError(w, http.StatusBadRequest, "invalid zip archive: "+zerr.Error())
+				return
+			}
+			for _, wf := range extracted {
+				fext, mt, isPr, isIm := classifyFile(wf.RelPath)
+				if _, err := s.store.UpsertModelFile(r.Context(), ModelFile{
+					ModelID:     m.ID,
+					RelPath:     wf.RelPath,
+					Filename:    filepath.Base(wf.RelPath),
+					Ext:         fext,
+					MimeType:    mt,
+					Size:        wf.Size,
+					SHA256:      wf.SHA256,
+					UpAxis:      "+z",
+					IsPrintable: isPr,
+					IsImage:     isIm,
+				}); err != nil {
+					writeError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				added++
+			}
+			continue
+		}
+		if !isCatalogableFile(cleanFn) {
+			_ = part.Close()
+			continue
+		}
+		rem := s.cfg.MaxUploadBytes - totalBytes
+		if rem < 0 {
+			rem = 0
+		}
+		wf, werr := s.storage.WriteFile(lib.RootPath, m.RelPath, cleanFn, part, rem)
 		_ = part.Close()
 		if werr != nil {
-			writeError(w, http.StatusInternalServerError, werr.Error())
+			writeError(w, http.StatusBadRequest, werr.Error())
 			return
 		}
-		ext, mt, isPr, isIm := classifyFile(wf.RelPath)
+		totalBytes += wf.Size
+		fext, mt, isPr, isIm := classifyFile(wf.RelPath)
 		if _, err := s.store.UpsertModelFile(r.Context(), ModelFile{
 			ModelID:     m.ID,
 			RelPath:     wf.RelPath,
 			Filename:    filepath.Base(wf.RelPath),
-			Ext:         ext,
+			Ext:         fext,
 			MimeType:    mt,
 			Size:        wf.Size,
 			SHA256:      wf.SHA256,
@@ -522,7 +598,7 @@ func (s *Server) addModelFiles(w http.ResponseWriter, r *http.Request) {
 		added++
 	}
 	if added == 0 {
-		writeError(w, http.StatusBadRequest, "no valid files uploaded")
+		writeError(w, http.StatusBadRequest, "no supported model files uploaded")
 		return
 	}
 	_ = s.store.RebuildFTSForModel(r.Context(), m.ID)

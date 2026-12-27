@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -507,24 +508,37 @@ WHERE f.model_id = ? AND f.id = ? AND m.deleted_at IS NULL`, modelID, fileID).
 	return f, l, modelRel, nil
 }
 
-// buildFTSQuery turns user search text into a safe FTS5 prefix-AND query.
+// buildFTSQuery turns user search text into a safe FTS5 query matching SQLite's unicode61 tokenizer.
+// Punctuation such as dots, underscores, or hyphens splits a term into adjacent sub-tokens so
+// queries like "v0.4" or "holder_v0.4" match "holder_v0.4.stl", while preserving all Unicode letters/digits.
 func buildFTSQuery(q string) string {
-	tokens := strings.Fields(q)
-	if len(tokens) == 0 {
+	fields := strings.Fields(q)
+	if len(fields) == 0 {
 		return ""
 	}
-	parts := make([]string, 0, len(tokens))
-	for _, tok := range tokens {
-		var clean strings.Builder
-		for _, r := range tok {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-				clean.WriteRune(r)
+	parts := make([]string, 0, len(fields))
+	for _, field := range fields {
+		sub := strings.FieldsFunc(field, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		if len(sub) == 0 {
+			continue
+		}
+		if len(sub) == 1 {
+			parts = append(parts, `"`+sub[0]+`"*`)
+			continue
+		}
+		// Match adjacent sub-tokens in order with prefix matching on the final sub-token.
+		// Example: "v0.4" -> ("v0" + "4"*), which matches "v0.4" and "v0.42".
+		phrase := make([]string, len(sub))
+		for i, tok := range sub {
+			if i == len(sub)-1 {
+				phrase[i] = `"` + tok + `"*`
+			} else {
+				phrase[i] = `"` + tok + `"`
 			}
 		}
-		if s := clean.String(); s != "" {
-			// Quote hyphenated tokens so FTS5 doesn't treat '-' as NOT operator.
-			parts = append(parts, `"`+s+`"*`)
-		}
+		parts = append(parts, "("+strings.Join(phrase, " + ")+")")
 	}
 	return strings.Join(parts, " AND ")
 }
@@ -543,6 +557,11 @@ type ListResult struct {
 	Page    int     `json:"page"`
 	Limit   int     `json:"limit"`
 	HasMore bool    `json:"has_more"`
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 func (s *Store) ListModels(ctx context.Context, flt ListFilter) (ListResult, error) {
@@ -569,14 +588,25 @@ func (s *Store) ListModels(ctx context.Context, flt ListFilter) (ListResult, err
 		where = append(where, "lower(mt.tag) = lower(?)")
 		args = append(args, strings.TrimSpace(flt.Tag))
 	}
-	if fts := buildFTSQuery(flt.Query); fts != "" {
-		joins = append(joins, "JOIN models_fts fts ON fts.model_id = m.id")
-		where = append(where, "models_fts MATCH ?")
-		args = append(args, fts)
-	} else if q := strings.TrimSpace(flt.Query); q != "" {
-		where = append(where, "(m.name LIKE ? OR m.notes LIKE ?)")
-		like := "%" + q + "%"
-		args = append(args, like, like)
+	if q := strings.TrimSpace(flt.Query); q != "" {
+		tokens := strings.Fields(q)
+		likeClauses := make([]string, 0, len(tokens))
+		likeArgs := make([]any, 0, len(tokens)*4)
+		for _, tok := range tokens {
+			pat := "%" + escapeLike(tok) + "%"
+			likeClauses = append(likeClauses,
+				`(m.name LIKE ? ESCAPE '\' OR m.notes LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM model_files mf WHERE mf.model_id = m.id AND mf.filename LIKE ? ESCAPE '\') OR EXISTS (SELECT 1 FROM model_tags mtq WHERE mtq.model_id = m.id AND mtq.tag LIKE ? ESCAPE '\'))`)
+			likeArgs = append(likeArgs, pat, pat, pat, pat)
+		}
+		likeExpr := "(" + strings.Join(likeClauses, " AND ") + ")"
+		if fts := buildFTSQuery(q); fts != "" {
+			where = append(where, "(m.id IN (SELECT model_id FROM models_fts WHERE models_fts MATCH ?) OR "+likeExpr+")")
+			args = append(args, fts)
+			args = append(args, likeArgs...)
+		} else {
+			where = append(where, likeExpr)
+			args = append(args, likeArgs...)
+		}
 	}
 
 	joinSQL := strings.Join(joins, " ")
@@ -741,7 +771,11 @@ func (s *Store) UpdateModel(ctx context.Context, id string, in UpdateModelInput)
 	}
 	srcURL := cur.SourceURL
 	if in.SourceURL != nil {
-		srcURL = strings.TrimSpace(*in.SourceURL)
+		validated, verr := validateSourceURL(*in.SourceURL)
+		if verr != nil {
+			return Model{}, verr
+		}
+		srcURL = validated
 	}
 	lic := cur.License
 	if in.License != nil {
@@ -800,7 +834,11 @@ ON CONFLICT(model_id, rel_path) DO UPDATE SET
 	ext = excluded.ext,
 	mime_type = excluded.mime_type,
 	size = excluded.size,
-	sha256 = CASE WHEN excluded.sha256 != '' THEN excluded.sha256 ELSE model_files.sha256 END,
+	sha256 = CASE
+		WHEN excluded.sha256 != '' THEN excluded.sha256
+		WHEN excluded.size != model_files.size THEN ''
+		ELSE model_files.sha256
+	END,
 	up_axis = excluded.up_axis,
 	is_printable = excluded.is_printable,
 	is_image = excluded.is_image`,

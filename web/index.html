@@ -24,6 +24,7 @@
   input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
   .btn:hover { border-color: var(--accent); }
+  .btn:disabled { opacity: .55; cursor: default; }
   .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
   .btn.primary:hover { background: #388bfd; }
   .btn.danger { border-color: #6e2b2b; color: #ff8b85; }
@@ -42,6 +43,7 @@
   .card-meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
   .tags { display: flex; flex-wrap: wrap; gap: 4px; }
   .tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--panel2); color: var(--muted); border: 1px solid var(--border); }
+  .load-more-wrap { display: flex; justify-content: center; margin-top: 18px; }
   .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.68); display: none; align-items: center; justify-content: center; z-index: 30; padding: 16px; }
   .modal-bg.open { display: flex; }
   .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 720px; max-height: 90vh; overflow: auto; padding: 18px; }
@@ -65,6 +67,9 @@
 <main>
   <div class="grid" id="grid"></div>
   <div id="empty" class="muted" style="display:none;padding:40px;text-align:center;">No models match your filter.</div>
+  <div class="load-more-wrap" id="more-wrap" style="display:none;">
+    <button class="btn" id="btn-more" type="button">Load more</button>
+  </div>
 </main>
 <footer>
   <span id="foot-info">Modelfold · Go + SQLite</span>
@@ -77,7 +82,7 @@
 
 <div class="modal-bg" id="upload-bg">
   <div class="modal">
-    <div class="modal-hdr"><h3 style="margin:0">Upload 3D Model</h3><button class="btn sm" onclick="closeUpload()">Close</button></div>
+    <div class="modal-hdr"><h3 style="margin:0">Upload 3D Model</h3><button type="button" class="btn sm" data-close-upload>Close</button></div>
     <form id="upload-form" style="display:flex;flex-direction:column;gap:10px;">
       <div><label class="muted">Files (.stl, .3mf, .obj, .zip, images, .scad)</label><input type="file" id="up-files" multiple required style="margin-top:4px"></div>
       <div><label class="muted">Name (optional — defaults to filename)</label><input type="text" id="up-name" placeholder="My awesome part"></div>
@@ -85,7 +90,7 @@
       <div><label class="muted">Notes</label><textarea id="up-notes" rows="3" placeholder="Print settings, clearances…"></textarea></div>
       <div id="up-err" style="color:var(--red);font-size:12px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button type="button" class="btn" onclick="closeUpload()">Cancel</button>
+        <button type="button" class="btn" data-close-upload>Cancel</button>
         <button type="submit" class="btn primary" id="up-submit">Upload</button>
       </div>
     </form>
@@ -94,11 +99,22 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let state = { q: "", library: "", tag: "", libs: [], tags: [], items: [] };
+const PAGE_LIMIT = 60;
+let state = { q: "", library: "", tag: "", libs: [], tags: [], items: [], page: 1, total: 0, hasMore: false, loading: false };
 const getTok = () => localStorage.getItem("modelfold_token") || "";
 const authHeaders = () => getTok() ? { "Authorization": "Bearer " + getTok() } : {};
-const fmtBytes = b => b >= 1048576 ? (b/1048576).toFixed(1) + " MB" : b >= 1024 ? (b/1024).toFixed(0) + " KB" : b + " B";
+const fmtBytes = b => {
+  if (b >= 1099511627776) return (b / 1099511627776).toFixed(2) + " TB";
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GB";
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+  if (b >= 1024) return (b / 1024).toFixed(0) + " KB";
+  return b + " B";
+};
 const esc = s => String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const safeHTTPURL = u => {
+  const s = String(u || "").trim();
+  return /^https?:\/\/\S+$/i.test(s) ? s : "";
+};
 
 async function api(path, opts = {}) {
   opts.headers = Object.assign({}, authHeaders(), opts.headers || {});
@@ -119,54 +135,92 @@ async function loadMeta() {
 
 function renderBars() {
   $("lib-bar").innerHTML = `<span class="muted">Libraries:</span> ` +
-    `<button class="chip ${state.library === "" ? "active" : ""}" onclick="setLib('')">All</button>` +
-    state.libs.map(l => `<button class="chip ${state.library === l.id ? "active" : ""}" onclick="setLib('${esc(l.id)}')">${esc(l.name)} (${l.model_count})</button>`).join("");
+    `<button type="button" class="chip ${state.library === "" ? "active" : ""}" data-lib="">All</button>` +
+    state.libs.map(l => `<button type="button" class="chip ${state.library === l.id ? "active" : ""}" data-lib="${esc(l.id)}">${esc(l.name)} (${l.model_count})</button>`).join("");
   $("tag-bar").innerHTML = `<span class="muted">Tags:</span> ` +
-    (state.tag ? `<button class="chip active" onclick="setTag('')">${esc(state.tag)} ×</button>` : "") +
+    (state.tag ? `<button type="button" class="chip active" data-tag="">${esc(state.tag)} ×</button>` : "") +
     state.tags.filter(t => t.tag.toLowerCase() !== state.tag.toLowerCase()).map(t =>
-      `<button class="chip" onclick="setTag('${esc(t.tag)}')">${esc(t.tag)} <span class="muted">${t.count}</span></button>`
+      `<button type="button" class="chip" data-tag="${esc(t.tag)}">${esc(t.tag)} <span class="muted">${t.count}</span></button>`
     ).join("");
 }
 
-function setLib(id) { state.library = id; renderBars(); loadModels(); }
-function setTag(t) { state.tag = t; renderBars(); loadModels(); }
+function setLib(id) { state.library = id; renderBars(); loadModels(true); }
+function setTag(t) { state.tag = t; renderBars(); loadModels(true); }
 
-async function loadModels() {
-  const p = new URLSearchParams({ limit: "200" });
-  if (state.q) p.set("q", state.q);
-  if (state.library) p.set("library", state.library);
-  if (state.tag) p.set("tag", state.tag);
-  const res = await api("/api/v1/models?" + p.toString());
-  state.items = res.items || [];
-  const g = $("grid");
-  $("empty").style.display = state.items.length ? "none" : "block";
-  g.innerHTML = state.items.map(m => `
-    <div class="card" onclick="openModel('${esc(m.id)}')">
+function renderCard(m) {
+  return `
+    <div class="card" data-model="${esc(m.id)}">
       <div class="thumb">${m.preview_image ? `<img src="${esc(m.preview_image)}" loading="lazy" alt="">` : `<span>${m.printable_count ? m.printable_count + " 3D file" + (m.printable_count>1?"s":"") : "Source files"}</span>`}</div>
       <div class="card-body">
         <div class="card-title" title="${esc(m.name)}">${esc(m.name)}</div>
         <div class="card-meta"><span>${esc(m.library_name || m.library_id)}</span><span>${m.printable_count} printable · ${m.file_count} files</span></div>
         <div class="tags">${(m.tags || []).slice(0, 4).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div>
       </div>
-    </div>`).join("");
+    </div>`;
+}
+
+function renderMoreButton() {
+  const wrap = $("more-wrap");
+  const btn = $("btn-more");
+  if (!state.hasMore) {
+    wrap.style.display = "none";
+    return;
+  }
+  wrap.style.display = "flex";
+  btn.disabled = state.loading;
+  btn.textContent = state.loading ? "Loading…" : `Load more (${state.items.length} of ${state.total})`;
+}
+
+async function loadModels(reset = true) {
+  if (state.loading && !reset) return;
+  if (reset) {
+    state.page = 1;
+    state.items = [];
+  } else {
+    state.page += 1;
+  }
+  state.loading = true;
+  renderMoreButton();
+  try {
+    const p = new URLSearchParams({ limit: String(PAGE_LIMIT), page: String(state.page) });
+    if (state.q) p.set("q", state.q);
+    if (state.library) p.set("library", state.library);
+    if (state.tag) p.set("tag", state.tag);
+    const res = await api("/api/v1/models?" + p.toString());
+    const batch = res.items || [];
+    state.total = Number(res.total || 0);
+    state.hasMore = Boolean(res.has_more);
+    state.items = reset ? batch : state.items.concat(batch);
+    const g = $("grid");
+    $("empty").style.display = state.items.length ? "none" : "block";
+    if (reset) {
+      g.innerHTML = batch.map(renderCard).join("");
+    } else if (batch.length) {
+      g.insertAdjacentHTML("beforeend", batch.map(renderCard).join(""));
+    }
+  } finally {
+    state.loading = false;
+    renderMoreButton();
+  }
 }
 
 async function openModel(id) {
   const m = await api("/api/v1/models/" + encodeURIComponent(id));
+  const safeUrl = safeHTTPURL(m.source_url);
   $("detail-modal").innerHTML = `
     <div class="modal-hdr">
       <div>
         <h3 style="margin:0 0 4px">${esc(m.name)}</h3>
         <div class="muted">${esc(m.library_name)} · <code>${esc(m.id)}</code> · ${esc(m.rel_path)}</div>
       </div>
-      <button class="btn sm" onclick="closeDetail()">Close</button>
+      <button type="button" class="btn sm" data-close-detail>Close</button>
     </div>
     ${m.preview_image ? `<img src="${esc(m.preview_image)}" style="max-height:240px;border-radius:8px;margin-bottom:10px;display:block;">` : ""}
-    ${m.source_url ? `<div style="margin-bottom:8px;"><a href="${esc(m.source_url)}" target="_blank" rel="noopener">${esc(m.source_url)} ↗</a></div>` : ""}
+    ${safeUrl ? `<div style="margin-bottom:8px;"><a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(safeUrl)} ↗</a></div>` : ""}
     <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center;">
       <input id="ed-name" type="text" value="${esc(m.name)}" style="flex:1">
       <input id="ed-tags" type="text" value="${esc((m.tags||[]).join(', '))}" placeholder="tags" style="flex:1">
-      <button class="btn sm primary" onclick="saveModel('${esc(m.id)}')">Save</button>
+      <button type="button" class="btn sm primary" data-save-model="${esc(m.id)}">Save</button>
     </div>
     ${m.notes ? `<pre style="white-space:pre-wrap;background:var(--panel2);padding:10px;border-radius:8px;font:12px/1.4 monospace;max-height:140px;overflow:auto;">${esc(m.notes)}</pre>` : ""}
     <div class="file-list">
@@ -189,12 +243,34 @@ async function saveModel(id) {
       body: JSON.stringify({ name: $("ed-name").value, tags })
     });
     $("det-msg").textContent = "Saved.";
-    await Promise.all([loadMeta(), loadModels()]);
+    await Promise.all([loadMeta(), loadModels(true)]);
   } catch (e) { $("det-msg").textContent = "Error: " + e.message; }
 }
 
 function closeDetail() { $("detail-bg").classList.remove("open"); }
 function closeUpload() { $("upload-bg").classList.remove("open"); }
+
+$("lib-bar").addEventListener("click", e => {
+  const btn = e.target.closest("[data-lib]");
+  if (btn) setLib(btn.dataset.lib);
+});
+$("tag-bar").addEventListener("click", e => {
+  const btn = e.target.closest("[data-tag]");
+  if (btn) setTag(btn.dataset.tag);
+});
+$("grid").addEventListener("click", e => {
+  const card = e.target.closest("[data-model]");
+  if (card) openModel(card.dataset.model);
+});
+$("detail-modal").addEventListener("click", e => {
+  if (e.target.closest("[data-close-detail]")) return closeDetail();
+  const saveBtn = e.target.closest("[data-save-model]");
+  if (saveBtn) saveModel(saveBtn.dataset.saveModel);
+});
+$("upload-bg").addEventListener("click", e => {
+  if (e.target === $("upload-bg") || e.target.closest("[data-close-upload]")) closeUpload();
+});
+$("btn-more").addEventListener("click", () => loadModels(false));
 
 $("btn-upload").onclick = () => { $("up-err").textContent = ""; $("upload-bg").classList.add("open"); };
 $("btn-token").onclick = () => {
@@ -205,7 +281,7 @@ $("btn-scan").onclick = async () => {
   try {
     $("btn-scan").textContent = "Scanning…";
     await api("/api/v1/scan", { method: "POST" });
-    await Promise.all([loadMeta(), loadModels()]);
+    await Promise.all([loadMeta(), loadModels(true)]);
   } catch (e) { alert("Scan failed: " + e.message); }
   finally { $("btn-scan").textContent = "Rescan"; }
 };
@@ -225,17 +301,16 @@ $("upload-form").onsubmit = async (ev) => {
     await api("/api/v1/models", { method: "POST", body: fd });
     closeUpload();
     $("upload-form").reset();
-    await Promise.all([loadMeta(), loadModels()]);
+    await Promise.all([loadMeta(), loadModels(true)]);
   } catch (e) { $("up-err").textContent = e.message; }
   finally { $("up-submit").disabled = false; }
 };
 
 let searchTimer;
-$("q").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.q = $("q").value.trim(); loadModels(); }, 180); };
+$("q").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.q = $("q").value.trim(); loadModels(true); }, 180); };
 $("detail-bg").onclick = e => { if (e.target === $("detail-bg")) closeDetail(); };
-$("upload-bg").onclick = e => { if (e.target === $("upload-bg")) closeUpload(); };
 
-loadMeta().then(loadModels).then(() => {
+loadMeta().then(() => loadModels(true)).then(() => {
   const m = location.pathname.match(/^\/models\/([a-zA-Z0-9_-]+)$/) || location.hash.match(/^#model=([a-zA-Z0-9_-]+)$/);
   if (m) openModel(m[1]).catch(() => {});
 });

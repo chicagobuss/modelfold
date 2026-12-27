@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,13 +12,18 @@ import (
 	"unicode"
 )
 
+const missingDeletePrefix = "missing:"
+
 // ScanReport summarizes a library scan run.
 type ScanReport struct {
 	LibrariesScanned int `json:"libraries_scanned"`
 	ModelsAdded      int `json:"models_added"`
 	ModelsUpdated    int `json:"models_updated"`
+	ModelsRemoved    int `json:"models_removed"`
+	ModelsRestored   int `json:"models_restored"`
 	FilesAdded       int `json:"files_added"`
 	FilesRemoved     int `json:"files_removed"`
+	RootFilesSkipped int `json:"root_files_skipped"`
 }
 
 // Scanner walks configured library folders in-place to pick up newly added or synced files.
@@ -79,8 +85,11 @@ func (sc *Scanner) ScanAll(ctx context.Context) (ScanReport, error) {
 		rep.LibrariesScanned++
 		rep.ModelsAdded += r.ModelsAdded
 		rep.ModelsUpdated += r.ModelsUpdated
+		rep.ModelsRemoved += r.ModelsRemoved
+		rep.ModelsRestored += r.ModelsRestored
 		rep.FilesAdded += r.FilesAdded
 		rep.FilesRemoved += r.FilesRemoved
+		rep.RootFilesSkipped += r.RootFilesSkipped
 	}
 	return rep, nil
 }
@@ -92,18 +101,39 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 		return rep, nil
 	}
 
-	// Load all known models (including soft-deleted ones so we don't resurrect deleted items).
+	// Report any catalogable files placed directly in the library root (models must live in subfolders).
+	if rootEnts, rerr := os.ReadDir(lib.RootPath); rerr == nil {
+		var rootFiles []string
+		for _, e := range rootEnts {
+			if !e.IsDir() && isCatalogableFile(e.Name()) {
+				rootFiles = append(rootFiles, e.Name())
+			}
+		}
+		if len(rootFiles) > 0 {
+			rep.RootFilesSkipped = len(rootFiles)
+			preview := rootFiles
+			if len(preview) > 5 {
+				preview = preview[:5]
+			}
+			log.Printf("scanner: library %q has %d file(s) directly in root (move into a subfolder to catalog): %s",
+				lib.ID, len(rootFiles), strings.Join(preview, ", "))
+		}
+	}
+
+	// Load all known models (distinguishing user soft-deletes from missing-on-disk folders).
 	rows, err := sc.store.db.QueryContext(ctx, `SELECT id, rel_path, deleted_at FROM models WHERE library_id = ?`, lib.ID)
 	if err != nil {
 		return rep, err
 	}
 	type knownModel struct {
-		id      string
-		relPath string
-		deleted bool
+		id        string
+		relPath   string
+		deleted   bool
+		missing   bool
 	}
 	knownByRel := map[string]knownModel{}
 	var activeModels []knownModel
+	var missingModels []knownModel
 	for rows.Next() {
 		var km knownModel
 		var del *string
@@ -112,16 +142,48 @@ func (sc *Scanner) scanLibraryLocked(ctx context.Context, lib Library) (ScanRepo
 			return rep, err
 		}
 		km.relPath = filepath.ToSlash(filepath.Clean(km.relPath))
-		km.deleted = del != nil
+		if del != nil {
+			km.deleted = true
+			km.missing = strings.HasPrefix(*del, missingDeletePrefix)
+		}
 		knownByRel[km.relPath] = km
 		if !km.deleted {
 			activeModels = append(activeModels, km)
+		} else if km.missing {
+			missingModels = append(missingModels, km)
 		}
 	}
 	_ = rows.Close()
 
-	// 1. Refresh files inside every existing active model directory.
+	// 1a. Restore models previously hidden because their folder was missing if the folder returned.
+	for _, km := range missingModels {
+		dirAbs, rerr := sc.storage.ResolvePath(lib.RootPath, km.relPath)
+		if rerr != nil {
+			continue
+		}
+		if dst, serr := os.Stat(dirAbs); serr == nil && dst.IsDir() {
+			if _, uerr := sc.store.db.ExecContext(ctx, `UPDATE models SET deleted_at = NULL, updated_at = ? WHERE id = ?`, nowISO(), km.id); uerr == nil {
+				added, removed, _, _ := sc.syncModelDir(ctx, lib, km.id, km.relPath)
+				_ = sc.store.RebuildFTSForModel(ctx, km.id)
+				rep.ModelsRestored++
+				rep.FilesAdded += added
+				rep.FilesRemoved += removed
+			}
+		}
+	}
+
+	// 1b. Refresh files inside every active model directory; hide models whose folder disappeared.
 	for _, km := range activeModels {
+		dirAbs, rerr := sc.storage.ResolvePath(lib.RootPath, km.relPath)
+		if rerr == nil {
+			if _, serr := os.Stat(dirAbs); os.IsNotExist(serr) {
+				if _, derr := sc.store.db.ExecContext(ctx, `UPDATE models SET deleted_at = ?, updated_at = ? WHERE id = ?`, missingDeletePrefix+nowISO(), nowISO(), km.id); derr == nil {
+					_, _ = sc.store.db.ExecContext(ctx, `DELETE FROM models_fts WHERE model_id = ?`, km.id)
+					rep.ModelsRemoved++
+				}
+				continue
+			}
+		}
 		added, removed, changed, err := sc.syncModelDir(ctx, lib, km.id, km.relPath)
 		if err != nil {
 			return rep, err
@@ -262,7 +324,7 @@ func (sc *Scanner) syncModelDir(ctx context.Context, lib Library, modelID, model
 				Ext:         ext,
 				MimeType:    mt,
 				Size:        info.Size(),
-				SHA256:      cur.SHA256,
+				SHA256:      "",
 				UpAxis:      cur.UpAxis,
 				IsPrintable: isPr,
 				IsImage:     isIm,
